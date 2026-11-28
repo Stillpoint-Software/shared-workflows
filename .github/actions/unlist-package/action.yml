@@ -1,0 +1,114 @@
+name: Unlist Package
+description: >-
+  Unlists one package version on nuget.org, authenticating through Trusted
+  Publishing. Run it from the calling repository's manage_package.yml.
+
+# Why a composite action, and why manage_package.yml: a nuget.org Trusted Publishing
+# policy names one repository and one workflow file, and the Hyperbee policies name
+# manage_package.yml, which both publishes and unlists. A composite action's steps
+# run in the caller's job, so the OIDC token carries the calling repository and its
+# manage_package.yml, which is what the policy matches. A reusable workflow would stamp this repository's identity on the
+# token instead (see the pack-and-publish action for the history).
+#
+# The policy must include the "Unlist or relist package versions" scope.
+#
+# The caller must grant `id-token: write` on the job.
+#
+# Unlisting hides a version from search and from version-range resolution. It is
+# reversible: relist it on the package's Manage page on nuget.org. Consumers that
+# pin the exact version still restore it.
+
+inputs:
+  package_id:
+    description: NuGet package ID, for example Hyperbee.Json.
+    required: true
+
+  package_version:
+    description: Exact version, for example 3.4.2. A leading 'v' is stripped.
+    required: true
+
+  dry_run:
+    description: >-
+      'true' signs in through Trusted Publishing and stops before unlisting, so a
+      dry run also proves the policy matches.
+    required: false
+    default: 'true'
+
+  nuget_user:
+    description: >-
+      NuGet.org profile name of the policy's creator. Not an email address. Pass the
+      NUGET_USER secret.
+    required: true
+
+  nuget_source:
+    description: NuGet source to unlist from.
+    required: false
+    default: 'https://api.nuget.org/v3/index.json'
+
+runs:
+  using: composite
+
+  steps:
+    - name: Validate inputs
+      id: check
+      shell: bash
+      env:
+        PACKAGE_ID: ${{ inputs.package_id }}
+        RAW_VERSION: ${{ inputs.package_version }}
+        NUGET_USER: ${{ inputs.nuget_user }}
+      run: |
+        set -euo pipefail
+
+        if [[ -z "${NUGET_USER}" ]]; then
+          echo "::error::nuget_user is empty. Set the NUGET_USER secret to the nuget.org profile name."
+          exit 1
+        fi
+
+        if [[ ! "${PACKAGE_ID}" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+          echo "::error::'${PACKAGE_ID}' is not a valid NuGet package ID."
+          exit 1
+        fi
+
+        version="${RAW_VERSION#[vV]}"
+        pattern='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
+        if [[ ! "${version}" =~ $pattern ]]; then
+          echo "::error::'${RAW_VERSION}' is not a valid SemVer 2.0.0 version."
+          exit 1
+        fi
+
+        echo "version=${version}" >> "$GITHUB_OUTPUT"
+        echo "Target: ${PACKAGE_ID} ${version}"
+
+    - name: NuGet login (Trusted Publishing)
+      id: login
+      uses: NuGet/login@v1
+      with:
+        user: ${{ inputs.nuget_user }}
+
+    - name: Dry run
+      if: inputs.dry_run == 'true'
+      shell: bash
+      env:
+        PACKAGE_ID: ${{ inputs.package_id }}
+        VERSION: ${{ steps.check.outputs.version }}
+      run: |
+        echo "[DRY RUN] Trusted Publishing sign-in succeeded. Would unlist ${PACKAGE_ID} ${VERSION}."
+
+    # On nuget.org, `dotnet nuget delete` unlists; it never removes the package.
+    - name: Unlist on nuget.org
+      if: inputs.dry_run != 'true'
+      shell: bash
+      env:
+        PACKAGE_ID: ${{ inputs.package_id }}
+        VERSION: ${{ steps.check.outputs.version }}
+        NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+        NUGET_SOURCE: ${{ inputs.nuget_source }}
+      run: |
+        set -euo pipefail
+        echo "Unlisting ${PACKAGE_ID} ${VERSION} ..."
+        dotnet nuget delete "${PACKAGE_ID}" "${VERSION}" \
+          --source "${NUGET_SOURCE}" \
+          --api-key "${NUGET_API_KEY}" \
+          --non-interactive \
+          --force-english-output
+        echo "Unlisted ${PACKAGE_ID} ${VERSION}."
