@@ -82,10 +82,31 @@ inputs:
     required: false
     default: artifacts
 
+  per_project_versions:
+    description: >-
+      'true' for a repository whose packable projects each carry their own
+      version.json, so each package is versioned from its own folder's history.
+      The pack then keeps each project's own version instead of stamping the
+      repository version onto every package, and only packages whose version is
+      not already on the push source are pushed. The default, 'false', keeps the
+      single-version behavior: every package gets the repository version.
+    required: false
+    default: 'false'
+
 outputs:
   package_version:
-    description: The NuGet package version that was packed and pushed.
+    description: >-
+      The repository's NuGet package version. With per_project_versions it is
+      only the root version.json's version, not any package's; read
+      published_packages instead.
     value: ${{ steps.nbgv.outputs.NuGetPackageVersion }}
+
+  published_packages:
+    description: >-
+      One 'PackageId Version' line per package this run pushed. With
+      per_project_versions, packages whose version was already published are
+      left out. Empty when nothing was new.
+    value: ${{ steps.select.outputs.published }}
 
   publish_mode:
     description: Either 'trusted-publishing' or 'api-key', whichever was used.
@@ -185,34 +206,116 @@ runs:
           echo "flag=" >> "$GITHUB_OUTPUT"
         fi
 
+    # In per-project mode each project's own Nerdbank.GitVersioning version is
+    # the package version, so the repository-wide override is left off.
     - name: Pack
       shell: bash
+      env:
+        PER_PROJECT: ${{ inputs.per_project_versions }}
+        REPO_VERSION: ${{ steps.nbgv.outputs.NuGetPackageVersion }}
       run: |
         set -euo pipefail
 
         mkdir -p "${{ inputs.artifacts_path }}"
 
+        VERSION_ARGS=()
+        if [[ "${PER_PROJECT}" != "true" ]]; then
+          VERSION_ARGS+=("-p:PackageVersion=${REPO_VERSION}")
+        fi
+
         dotnet pack --no-build \
           -c "${{ inputs.build_configuration }}" \
           "${{ steps.sln.outputs.sln }}" \
           -o "${{ inputs.artifacts_path }}" \
-          -p:PackageVersion="${{ steps.nbgv.outputs.NuGetPackageVersion }}" \
+          "${VERSION_ARGS[@]}" \
           -p:PackageReleaseNotes="https://github.com/${{ github.repository }}/releases/latest" \
           -p:RepositoryUrl="https://github.com/${{ github.repository }}" \
           -p:PackageProjectUrl="https://github.com/${{ github.repository }}" \
           ${{ steps.rel.outputs.flag }}
 
+    # A package whose folder has not changed since its last release re-packs to
+    # the version already published. In per-project mode those are moved aside,
+    # so the push sends only new versions and the output names exactly what
+    # shipped. --skip-duplicate stays on the push as a second line of defense.
+    # In single-version mode every package is pushed, as before.
+    - name: Select packages to push
+      id: select
+      shell: bash
+      env:
+        PER_PROJECT: ${{ inputs.per_project_versions }}
+        ARTIFACTS: ${{ inputs.artifacts_path }}
+        SOURCE: ${{ inputs.nuget_source }}
+      run: |
+        set -euo pipefail
+        shopt -s nullglob
+
+        # The flat-container base address comes from the source's service index,
+        # so this works for any NuGet v3 source, not only nuget.org. Single-version
+        # mode never needs it.
+        BASE=""
+        if [[ "${PER_PROJECT}" == "true" ]]; then
+          BASE="$(curl -fsSL "${SOURCE}" | jq -r '[.resources[] | select(."@type" | startswith("PackageBaseAddress"))][0]."@id"')"
+          if [[ -z "${BASE}" || "${BASE}" == "null" ]]; then
+            echo "::error::No PackageBaseAddress resource in ${SOURCE}; cannot tell which versions are published."
+            exit 1
+          fi
+          BASE="${BASE%/}"
+        fi
+
+        mkdir -p "${ARTIFACTS}/already-published"
+        PUBLISHED=""
+
+        for pkg in "${ARTIFACTS}"/*.nupkg; do
+          nuspec="$(unzip -p "$pkg" '*.nuspec')"
+          id="$(grep -oPm1 '(?<=<id>)[^<]+' <<< "$nuspec")"
+          version="$(grep -oPm1 '(?<=<version>)[^<]+' <<< "$nuspec")"
+          lower_id="${id,,}"
+          lower_version="${version,,}"
+
+          exists="false"
+          if [[ "${PER_PROJECT}" == "true" ]]; then
+            # 404 means the package id was never published, so the version is new.
+            listing="$(curl -fsSL "${BASE}/${lower_id}/index.json" 2>/dev/null || echo '{"versions":[]}')"
+            if jq -e --arg v "${lower_version}" '.versions | index($v)' <<< "$listing" > /dev/null; then
+              exists="true"
+            fi
+          fi
+
+          if [[ "$exists" == "true" ]]; then
+            echo "Already published, not pushing: ${id} ${version}"
+            mv "$pkg" "${ARTIFACTS}/already-published/"
+            snupkg="${pkg%.nupkg}.snupkg"
+            if [[ -f "$snupkg" ]]; then mv "$snupkg" "${ARTIFACTS}/already-published/"; fi
+          else
+            echo "New, will push: ${id} ${version}"
+            PUBLISHED+="${id} ${version}"$'\n'
+          fi
+        done
+
+        if [[ -z "${PUBLISHED}" ]]; then
+          echo "any=false" >> "$GITHUB_OUTPUT"
+          echo "No new package versions to push."
+        else
+          echo "any=true" >> "$GITHUB_OUTPUT"
+        fi
+
+        {
+          echo "published<<PUBLISHED_EOF"
+          printf '%s' "${PUBLISHED}"
+          echo "PUBLISHED_EOF"
+        } >> "$GITHUB_OUTPUT"
+
     # Deliberately after the pack. The minted key lasts one hour and each OIDC token
     # buys exactly one key, so it is requested as late as possible.
     - name: NuGet login (Trusted Publishing)
       id: login
-      if: steps.mode.outputs.mode == 'trusted-publishing'
+      if: steps.mode.outputs.mode == 'trusted-publishing' && steps.select.outputs.any == 'true'
       uses: NuGet/login@v1
       with:
         user: ${{ inputs.nuget_user }}
 
     - name: Push to NuGet (Trusted Publishing)
-      if: steps.mode.outputs.mode == 'trusted-publishing'
+      if: steps.mode.outputs.mode == 'trusted-publishing' && steps.select.outputs.any == 'true'
       shell: bash
       run: |
         dotnet nuget push "${{ inputs.artifacts_path }}/*.nupkg" \
@@ -221,7 +324,7 @@ runs:
           --skip-duplicate
 
     - name: Push to NuGet (API key)
-      if: steps.mode.outputs.mode == 'api-key'
+      if: steps.mode.outputs.mode == 'api-key' && steps.select.outputs.any == 'true'
       shell: bash
       run: |
         dotnet nuget push "${{ inputs.artifacts_path }}/*.nupkg" \
