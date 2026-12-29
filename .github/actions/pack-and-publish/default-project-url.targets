@@ -1,0 +1,10 @@
+<Project>
+  <!--
+    Fills in PackageProjectUrl for a project that sets none. It is imported after the
+    project's own body, so a link from a csproj or Directory.Build.props wins. Passing
+    -p:PackageProjectUrl to dotnet pack would override both.
+  -->
+  <PropertyGroup Condition="'$(PackageProjectUrl)' == ''">
+    <PackageProjectUrl>$(DefaultPackageProjectUrl)</PackageProjectUrl>
+  </PropertyGroup>
+</Project>

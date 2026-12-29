@@ -208,11 +208,16 @@ runs:
 
     # In per-project mode each project's own Nerdbank.GitVersioning version is
     # the package version, so the repository-wide override is left off.
+    #
+    # The project link is only a default: a repository that sets PackageProjectUrl,
+    # for example to its docs site, keeps its own. The second property covers
+    # projects with several target frameworks, which pack from the outer build.
     - name: Pack
       shell: bash
       env:
         PER_PROJECT: ${{ inputs.per_project_versions }}
         REPO_VERSION: ${{ steps.nbgv.outputs.NuGetPackageVersion }}
+        DEFAULT_URL_TARGETS: ${{ github.action_path }}/default-project-url.targets
       run: |
         set -euo pipefail
 
@@ -230,7 +235,9 @@ runs:
           "${VERSION_ARGS[@]}" \
           -p:PackageReleaseNotes="https://github.com/${{ github.repository }}/releases/latest" \
           -p:RepositoryUrl="https://github.com/${{ github.repository }}" \
-          -p:PackageProjectUrl="https://github.com/${{ github.repository }}" \
+          -p:DefaultPackageProjectUrl="https://github.com/${{ github.repository }}" \
+          -p:CustomAfterMicrosoftCommonTargets="${DEFAULT_URL_TARGETS}" \
+          -p:CustomAfterMicrosoftCommonCrossTargetingTargets="${DEFAULT_URL_TARGETS}" \
           ${{ steps.rel.outputs.flag }}
 
     # A package whose folder has not changed since its last release re-packs to
